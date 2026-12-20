@@ -1,6 +1,19 @@
 import { useState, useEffect } from 'react';
 import { Routes, Route, NavLink } from 'react-router-dom';
-import { Map, BarChart2, Layers, ChevronDown, Sun, Moon, Info, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import {
+  Map,
+  BarChart3,
+  Layers,
+  ChevronDown,
+  Sun,
+  Moon,
+  Info,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Leaf,
+  Activity
+} from 'lucide-react';
+
 import './App.css';
 import { API_BASE } from './api';
 import { useTheme } from './ThemeContext';
@@ -13,31 +26,42 @@ import ScenarioView from './pages/ScenarioView';
 
 function App() {
   const { theme, toggleTheme } = useTheme();
+
   const [showAbout, setShowAbout] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem('urban-heat-sidebar-collapsed') === 'true'
   );
-
-  const toggleSidebar = () => {
-    setSidebarCollapsed((c) => {
-      localStorage.setItem('urban-heat-sidebar-collapsed', String(!c));
-      return !c;
-    });
-  };
 
   const [cities, setCities] = useState([]);
   const [selectedCity, setSelectedCity] = useState(null);
   const [loadingCities, setLoadingCities] = useState(true);
   const [citiesError, setCitiesError] = useState(null);
 
+  const toggleSidebar = () => {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      localStorage.setItem('urban-heat-sidebar-collapsed', String(next));
+      return next;
+    });
+  };
+
   const fetchCities = () => {
     setLoadingCities(true);
     setCitiesError(null);
+
     fetch(`${API_BASE}/api/v1/cities`)
-      .then((res) => res.json())
+      .then((res) => {
+        if (!res.ok) throw new Error(`Server returned ${res.status}`);
+        return res.json();
+      })
       .then((data) => {
-        setCities(data.cities || []);
-        setSelectedCity(data.default_city || (data.cities[0] && data.cities[0].id));
+        const availableCities = data.cities || [];
+        setCities(availableCities);
+        setSelectedCity((current) =>
+          availableCities.some((city) => city.id === current)
+            ? current
+            : data.default_city || availableCities[0]?.id || null
+        );
       })
       .catch((err) => {
         console.error('Failed to load city list:', err);
@@ -50,91 +74,150 @@ function App() {
     fetchCities();
   }, []);
 
-  const activeCity = cities.find((c) => c.id === selectedCity);
+  const activeCity = cities.find((city) => city.id === selectedCity);
 
   return (
-    <div className="app-container">
-      {/* Sidebar Navigation */}
+    <div className={`app-container ${theme}-theme`}>
+
+      {/* SIDEBAR */}
       <aside className={`sidebar glass-panel${sidebarCollapsed ? ' collapsed' : ''}`}>
+
         <div className="sidebar-header">
-          <div className="logo-icon">🔥</div>
-          <div className="logo-text">
-            <h2>Urban Heat</h2>
-            <p>Urban Heat Island Tracker</p>
+
+          <div className="logo-icon">
+            <Leaf size={23} />
           </div>
+
+          <div className="logo-text">
+            <h2>GreenShield <span>AI</span></h2>
+            <p>Urban Heat Intelligence</p>
+          </div>
+
           <button
             className="sidebar-collapse-btn"
             onClick={toggleSidebar}
-            aria-label="Collapse sidebar"
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
-            <PanelLeftClose size={16} />
+            {sidebarCollapsed
+              ? <PanelLeftOpen size={17} />
+              : <PanelLeftClose size={17} />}
           </button>
+
         </div>
 
+        {/* CITY SELECTOR */}
         <div className="city-selector-wrap">
-          <label htmlFor="city-select" className="city-selector-label">City</label>
+
+          <label htmlFor="city-select" className="city-selector-label">
+            MONITORING LOCATION
+          </label>
+
           <div className="city-selector">
+
             <select
               id="city-select"
               value={selectedCity || ''}
               onChange={(e) => setSelectedCity(e.target.value)}
               disabled={loadingCities || cities.length === 0}
             >
-              {loadingCities && <option>Loading cities…</option>}
-              {!loadingCities && cities.length === 0 && <option>No cities available</option>}
-              {cities.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}{c.country === 'India' ? '' : `, ${c.country}`}
+              {loadingCities && <option value="">Loading cities...</option>}
+
+              {!loadingCities && cities.length === 0 && (
+                <option value="">No cities available</option>
+              )}
+
+              {cities.map((city) => (
+                <option key={city.id} value={city.id}>
+                  {city.name}
+                  {city.country === 'India' ? '' : `, ${city.country}`}
                 </option>
               ))}
             </select>
+
             <ChevronDown size={16} className="city-selector-chevron" />
+
           </div>
         </div>
 
+        {/* NAVIGATION */}
+        <div className="nav-section-label">WORKSPACE</div>
+
         <nav className="sidebar-nav">
-          <NavLink to="/" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'} end>
-            <Map size={20} />
-            <span>Heat Map</span>
+
+          <NavLink
+            to="/"
+            className={({ isActive }) =>
+              isActive ? 'nav-item active' : 'nav-item'
+            }
+            end
+          >
+            <Map size={19} />
+            <span>Heat Intelligence</span>
           </NavLink>
 
-          <NavLink to="/drivers" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <BarChart2 size={20} />
-            <span>Heat Drivers</span>
+          <NavLink
+            to="/drivers"
+            className={({ isActive }) =>
+              isActive ? 'nav-item active' : 'nav-item'
+            }
+          >
+            <BarChart3 size={19} />
+            <span>AI Heat Drivers</span>
           </NavLink>
 
-          <NavLink to="/scenarios" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <Layers size={20} />
-            <span>Scenarios</span>
+          <NavLink
+            to="/scenarios"
+            className={({ isActive }) =>
+              isActive ? 'nav-item active' : 'nav-item'
+            }
+          >
+            <Layers size={19} />
+            <span>Mitigation Lab</span>
           </NavLink>
+
         </nav>
 
+        {/* SIDEBAR FOOTER */}
         <div className="sidebar-footer">
-          <button className="instructions-row" onClick={() => setShowAbout(true)}>
-            <span className="instructions-label">Instructions</span>
-            <span className="info-trigger">
-              <Info size={12} />
-            </span>
+
+          <div className="system-status">
+            <Activity size={14} />
+            <span>Climate Intelligence Platform</span>
+          </div>
+
+          <button
+            className="instructions-row"
+            onClick={() => setShowAbout(true)}
+          >
+            <span className="instructions-label">About GreenShield AI</span>
+            <Info size={15} />
           </button>
 
           <div className="theme-toggle-row">
+
             <span className="theme-toggle-label">
               {theme === 'light' ? <Sun size={14} /> : <Moon size={14} />}
-              {theme === 'light' ? 'Light' : 'Dark'} mode
+              {theme === 'light' ? 'Light mode' : 'Dark mode'}
             </span>
+
             <button
               className={`theme-toggle-btn${theme === 'light' ? ' is-light' : ''}`}
               onClick={toggleTheme}
               aria-label="Toggle light and dark theme"
             >
               <span className="toggle-thumb">
-                {theme === 'light' ? <Sun size={11} /> : <Moon size={11} />}
+                {theme === 'light'
+                  ? <Sun size={11} />
+                  : <Moon size={11} />}
               </span>
             </button>
+
           </div>
         </div>
+
       </aside>
 
+      {/* RESTORE SIDEBAR */}
       {sidebarCollapsed && (
         <button
           className="sidebar-restore-btn"
@@ -145,22 +228,59 @@ function App() {
         </button>
       )}
 
-      {/* Main Content Area */}
+      {/* MAIN CONTENT */}
       <main className="main-content">
+
         {selectedCity && (
           <Routes>
-            <Route path="/" element={<MapView key={selectedCity} city={selectedCity} cityInfo={activeCity} />} />
-            <Route path="/drivers" element={<DriversView key={selectedCity} city={selectedCity} cityInfo={activeCity} />} />
-            <Route path="/scenarios" element={<ScenarioView key={selectedCity} city={selectedCity} cityInfo={activeCity} />} />
+            <Route
+              path="/"
+              element={
+                <MapView
+                  key={selectedCity}
+                  city={selectedCity}
+                  cityInfo={activeCity}
+                />
+              }
+            />
+
+            <Route
+              path="/drivers"
+              element={
+                <DriversView
+                  key={selectedCity}
+                  city={selectedCity}
+                  cityInfo={activeCity}
+                />
+              }
+            />
+
+            <Route
+              path="/scenarios"
+              element={
+                <ScenarioView
+                  key={selectedCity}
+                  city={selectedCity}
+                  cityInfo={activeCity}
+                />
+              }
+            />
           </Routes>
         )}
 
         {!selectedCity && (
-          <ServerWakingNotice onRetry={fetchCities} error={citiesError} />
+          <ServerWakingNotice
+            onRetry={fetchCities}
+            error={citiesError}
+          />
         )}
+
       </main>
 
-      {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
+      {showAbout && (
+        <AboutModal onClose={() => setShowAbout(false)} />
+      )}
+
     </div>
   );
 }

@@ -7,10 +7,15 @@
   "platform": "landsat-8",
   "cells_covered": 4225,
   "total_cells": 4225,
+  "valid_pixels": 1188036,
+  "total_pixels": 1188036,
   "validation": {
     "rmse_c": 8.06,
     "mae_c": 7.15,
-    "correlation": -0.338
+    "correlation": -0.338,
+    "comparison_cells": 4225,
+    "comparison_type": "synthetic_vs_landsat"
   },
-  "fetched_at": "2026-06-22T03:08:58.228257Z"
+  "validation_note": "Diagnostic comparison against synthetic lst_mean; not independent XGBoost validation.",
+  "fetched_at": "2026-12-20T10:05:50.419607Z"
 }

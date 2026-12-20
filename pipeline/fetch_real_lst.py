@@ -1,64 +1,49 @@
+
 """
-Fetch REAL Land Surface Temperature from Landsat Collection 2 Level-2,
-via Microsoft's free Planetary Computer STAC API, and validate the
-app's synthetic data against it.
+Fetch real Land Surface Temperature from Landsat Collection 2 Level-2
+through Microsoft's Planetary Computer STAC API.
 
-This is NOT part of the synthetic demo pipeline — it talks to a live
-satellite data catalog over the open internet, so it must be run from a
-machine with normal (unrestricted) internet access. No API key, account,
-or payment is required; Planetary Computer's STAC catalog is free and
-public.
-
-What it does:
-    1. Searches Landsat 8/9 Collection 2 Level-2 for the most recent,
-       least-cloudy scene covering the target city.
-    2. Reads just the thermal band (ST_B10 / "lwir11"), windowed to the
-       city's bounding box — no full-scene download needed.
-    3. Calibrates digital numbers to real surface temperature in °C,
-       using the official USGS scale/offset (same formula already used
-       in 02_preprocess_lst.py for consistency).
-    4. Computes the zonal mean per grid cell, using the SAME grid this
-       city's synthetic data already uses — so it lines up cell-for-cell.
-    5. Compares the real measurement against the synthetic estimate for
-       every cell and reports RMSE / MAE / correlation.
-    6. Saves both the real per-cell values and the comparison metadata,
-       which the API then serves at GET /api/v1/validation?city=<id>.
-
-Usage:
-    pip install pystac-client planetary-computer rasterstats
-    python -m pipeline.fetch_real_lst              # defaults to new_delhi
-    python -m pipeline.fetch_real_lst mumbai        # or any other city
+This script compares Landsat observations with the project's synthetic
+temperature estimates. This is a diagnostic comparison, NOT independent
+validation of the XGBoost model.
 """
 
 import json
 import sys
+import time
 from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
 import geopandas as gpd
 import rasterio
-from rasterio.windows import from_bounds
-from rasterio.warp import transform_bounds
 
-from pipeline.config import CITIES, PROCESSED_DIR, LANDSAT_SCALE_FACTOR, LANDSAT_OFFSET
+from rasterio.windows import from_bounds, Window
+from rasterio.warp import transform_bounds
+from rasterio.transform import rowcol
+
+from pipeline.config import (
+    CITIES,
+    PROCESSED_DIR,
+    LANDSAT_SCALE_FACTOR,
+    LANDSAT_OFFSET,
+)
 
 STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 
 
+class FetchError(Exception):
+    """Raised when a city's satellite fetch fails."""
+    pass
+
+
 def _search_best_scene(catalog, bbox_list, cloud_cover_max=30):
-    """
-    Search for the least-cloudy Landsat 8/9 scene over the bbox.
-    Tries the app's labeled hot season first (Apr-Jun of the current
-    year), then falls back to the last 2 years of any season if nothing
-    clear enough is found — heavy cloud cover during monsoon months can
-    occasionally rule out the narrow window.
-    """
+    """Find a low-cloud Landsat 8/9 scene covering the requested city."""
+
     today = datetime.utcnow().date()
-    this_year = today.year
 
     windows = [
-        (f"{this_year}-04-01", today.isoformat()),
+        (f"{today.year}-04-01", today.isoformat()),
         ((today - timedelta(days=730)).isoformat(), today.isoformat()),
     ]
 
@@ -72,242 +57,499 @@ def _search_best_scene(catalog, bbox_list, cloud_cover_max=30):
                 "platform": {"in": ["landsat-8", "landsat-9"]},
             },
         )
+
         items = list(search.item_collection())
+
         if items:
-            return min(items, key=lambda it: it.properties.get("eo:cloud_cover", 100))
+            return min(
+                items,
+                key=lambda item: item.properties.get(
+                    "eo:cloud_cover", 100
+                ),
+            )
 
     return None
 
 
-class FetchError(Exception):
-    """Raised when a single city's fetch fails — lets batch runs skip and continue."""
-    pass
+def fetch_real_lst(city_id="new_delhi", cloud_cover_max=30):
 
-
-def fetch_real_lst(city_id: str = "new_delhi", cloud_cover_max: int = 30):
     try:
         import pystac_client
         import planetary_computer
         from rasterstats import zonal_stats
-    except ImportError:
-        print("Missing packages. Run:")
-        print("  pip install pystac-client planetary-computer rasterstats")
-        raise FetchError("missing satellite packages")
+
+    except ImportError as exc:
+        raise FetchError(
+            "Missing packages. Install pystac-client, "
+            "planetary-computer and rasterstats."
+        ) from exc
 
     if city_id not in CITIES:
-        print(f"Unknown city_id '{city_id}'. Available: {', '.join(CITIES.keys())}")
-        raise FetchError(f"unknown city_id '{city_id}'")
+        raise FetchError(f"Unknown city: {city_id}")
 
     city = CITIES[city_id]
+
     bbox = city["bbox"]
-    bbox_list = [bbox["west"], bbox["south"], bbox["east"], bbox["north"]]
 
-    grid_path = PROCESSED_DIR / city_id / "grid.geojson"
-    features_path = PROCESSED_DIR / city_id / "features.parquet"
+    bbox_list = [
+        bbox["west"],
+        bbox["south"],
+        bbox["east"],
+        bbox["north"],
+    ]
+
+    city_dir = PROCESSED_DIR / city_id
+
+    grid_path = city_dir / "grid.geojson"
+    features_path = city_dir / "features.parquet"
+
     if not grid_path.exists():
-        print(f"No grid found at {grid_path}.")
-        print(f"Run `python -m pipeline.generate_synthetic {city_id}` first.")
-        raise FetchError(f"no grid for '{city_id}'")
+        raise FetchError(f"Grid not found: {grid_path}")
 
-    print(f"Searching Landsat Collection 2 Level-2 for {city['name']}, {city['state']}...")
+    print(f"\nSearching Landsat data for {city['name']}...")
 
-    catalog = pystac_client.Client.open(STAC_URL, modifier=planetary_computer.sign_inplace)
-    item = _search_best_scene(catalog, bbox_list, cloud_cover_max)
+    catalog = pystac_client.Client.open(
+        STAC_URL,
+        modifier=planetary_computer.sign_inplace,
+    )
+
+    item = _search_best_scene(
+        catalog,
+        bbox_list,
+        cloud_cover_max,
+    )
 
     if item is None:
-        print(f"No scenes found under {cloud_cover_max}% cloud cover in the last 2 years.")
-        print("Try increasing cloud_cover_max, or check your internet connection.")
-        raise FetchError(f"no suitable scene for '{city_id}'")
+        raise FetchError("No suitable Landsat scene found.")
 
-    print(f"  Selected scene : {item.id}")
-    print(f"  Date           : {item.properties['datetime']}")
-    print(f"  Cloud cover    : {item.properties.get('eo:cloud_cover')}%")
-    print(f"  Platform       : {item.properties.get('platform')}")
+    print(f"Scene: {item.id}")
+    print(f"Date: {item.properties['datetime']}")
+    print(f"Cloud cover: {item.properties.get('eo:cloud_cover')}%")
 
     asset = item.assets.get("lwir11") or item.assets.get("ST_B10")
-    if asset is None:
-        print("Surface temperature band not found on this scene.")
-        raise FetchError(f"no thermal band asset for '{city_id}'")
 
-    print("Reading thermal band (windowed to city bbox only — no full download)...")
+    if asset is None:
+        raise FetchError("Landsat thermal band not found.")
+
+    print("Reading Landsat thermal band...")
+
     with rasterio.open(asset.href) as src:
-        west, south, east, north = transform_bounds("EPSG:4326", src.crs, *bbox_list)
-        window = from_bounds(west, south, east, north, transform=src.transform)
-        dn = src.read(1, window=window).astype(np.float32)
-        win_transform = src.window_transform(window)
+
         raster_crs = src.crs
 
+        if raster_crs is None:
+            raise FetchError("Raster CRS is missing.")
+
+        west, south, east, north = transform_bounds(
+            "EPSG:4326",
+            raster_crs,
+            *bbox_list,
+        )
+
+        raw_window = from_bounds(
+            west,
+            south,
+            east,
+            north,
+            transform=src.transform,
+        )
+
+        # Round outward to whole pixels and clip to raster bounds.
+        col_start = max(0, int(np.floor(raw_window.col_off)))
+        row_start = max(0, int(np.floor(raw_window.row_off)))
+
+        col_end = min(
+            src.width,
+            int(np.ceil(raw_window.col_off + raw_window.width)),
+        )
+
+        row_end = min(
+            src.height,
+            int(np.ceil(raw_window.row_off + raw_window.height)),
+        )
+
+        if col_end <= col_start or row_end <= row_start:
+            raise FetchError("City bounding box does not overlap raster.")
+
+        window = Window(
+            col_start,
+            row_start,
+            col_end - col_start,
+            row_end - row_start,
+        )
+
+        dn = src.read(
+            1,
+            window=window,
+            masked=True,
+        ).astype(np.float32)
+
+        win_transform = src.window_transform(window)
+
+        raster_nodata = src.nodata
+
     if dn.size == 0:
-        print("Windowed read returned no data — bbox may not be covered by this scene.")
-        raise FetchError(f"empty window read for '{city_id}'")
+        raise FetchError("Empty Landsat raster window.")
 
-    # --- Sanity check: confirm the windowed array is actually aligned with
-    # geography the way we expect, before trusting any zonal stats from it.
-    # We independently sample the raster at the city's known center point
-    # two different ways and confirm they agree. If they don't, something
-    # in the windowing/CRS handling is flipped or offset.
-    import pyproj
-    from rasterio.transform import rowcol as _rowcol
+    # Convert digital numbers to temperature.
+    # USGS Collection 2 Level-2 surface temperature calibration.
+    dn_data = dn.filled(np.nan)
 
-    to_raster_crs = pyproj.Transformer.from_crs("EPSG:4326", raster_crs, always_xy=True)
-    center_lon, center_lat = city["center"]
-    cx, cy = to_raster_crs.transform(center_lon, center_lat)
-    win_west, win_south, win_east, win_north = rasterio.transform.array_bounds(
-        dn.shape[0], dn.shape[1], win_transform
+    invalid = (
+        np.ma.getmaskarray(dn)
+        | ~np.isfinite(dn_data)
+        | (dn_data == 0)
     )
-    print(f"\n  [diagnostic] Window bounds (raster CRS): "
-          f"({win_west:.0f}, {win_south:.0f}) to ({win_east:.0f}, {win_north:.0f})")
-    print(f"  [diagnostic] City center in raster CRS  : ({cx:.0f}, {cy:.0f})")
 
-    if win_west <= cx <= win_east and win_south <= cy <= win_north:
-        r, c = _rowcol(win_transform, cx, cy)
-        if 0 <= r < dn.shape[0] and 0 <= c < dn.shape[1]:
-            center_val = lst_celsius[r, c]
-            print(f"  [diagnostic] LST directly under city center (row={r}, col={c}): "
-                  f"{center_val:.1f}°C")
-        else:
-            print("  [diagnostic] City center falls outside the windowed array bounds (unexpected).")
-    else:
-        print("  [diagnostic] City center falls outside the computed window — check bbox/CRS handling.")
-    print()
+    lst_kelvin = (
+        dn_data * LANDSAT_SCALE_FACTOR + LANDSAT_OFFSET
+    )
 
-    # Official USGS calibration: DN -> Kelvin -> Celsius
-    lst_kelvin = dn * LANDSAT_SCALE_FACTOR + LANDSAT_OFFSET
     lst_celsius = lst_kelvin - 273.15
-    lst_celsius[(lst_celsius < -20) | (lst_celsius > 70)] = np.nan  # mask obvious bad pixels
 
-    valid_pct = 100 * np.sum(~np.isnan(lst_celsius)) / lst_celsius.size
-    print(f"  Real LST range : {np.nanmin(lst_celsius):.1f}°C to {np.nanmax(lst_celsius):.1f}°C "
-          f"({valid_pct:.0f}% valid pixels)")
+    invalid |= (
+        (lst_celsius < -20)
+        | (lst_celsius > 70)
+    )
 
-    # Zonal mean per grid cell, using this city's existing grid
+    lst_celsius[invalid] = np.nan
+
+    valid_count = int(np.sum(np.isfinite(lst_celsius)))
+
+    if valid_count == 0:
+        raise FetchError("No valid Landsat temperature pixels.")
+
+    valid_pct = 100 * valid_count / lst_celsius.size
+
+    print(
+        f"Landsat temperature range: "
+        f"{np.nanmin(lst_celsius):.2f} to "
+        f"{np.nanmax(lst_celsius):.2f} C"
+    )
+
+    print(f"Valid pixels: {valid_pct:.2f}%")
+
+    # City-centre diagnostic.
+    import pyproj
+
+    to_raster_crs = pyproj.Transformer.from_crs(
+        "EPSG:4326",
+        raster_crs,
+        always_xy=True,
+    )
+
+    center_lon, center_lat = city["center"]
+
+    cx, cy = to_raster_crs.transform(
+        center_lon,
+        center_lat,
+    )
+
+    r, c = rowcol(win_transform, cx, cy)
+
+    if 0 <= r < lst_celsius.shape[0] and 0 <= c < lst_celsius.shape[1]:
+        center_val = lst_celsius[r, c]
+
+        print(
+            f"City-centre pixel temperature: "
+            f"{center_val:.2f} C"
+        )
+    else:
+        print("City centre is outside the raster window.")
+
+    # Read grid and transform to raster CRS.
     grid = gpd.read_file(grid_path)
+
+    if grid.crs is None:
+        raise FetchError("Grid CRS is missing.")
+
     grid_in_raster_crs = grid.to_crs(raster_crs)
 
+    # Calculate mean satellite temperature per grid cell.
     stats = zonal_stats(
         grid_in_raster_crs.geometry,
         lst_celsius,
         affine=win_transform,
         stats=["mean", "count"],
         nodata=np.nan,
+        all_touched=False,
     )
-    grid["lst_satellite_c"] = [s["mean"] for s in stats]
-    cells_covered = int(sum(1 for s in stats if s["mean"] is not None))
 
-    # Cross-check: find whichever grid cell contains the city center and
-    # compare its zonal_stats mean against the direct pixel sample above.
-    # These should be close (same physical location, two methods). A large
-    # mismatch points squarely at a bug in the zonal_stats/grid alignment
-    # step rather than the raw raster read.
+    grid["lst_satellite_c"] = [
+        s["mean"] for s in stats
+    ]
+
+    cells_covered = int(
+        sum(s["mean"] is not None for s in stats)
+    )
+
+    print(
+        f"Grid cells with valid observations: "
+        f"{cells_covered}/{len(grid)}"
+    )
+
+    # City-centre grid-cell cross-check.
     try:
         from shapely.geometry import Point
-        center_point = Point(*city["center"])
-        containing = grid[grid.geometry.contains(center_point)]
-        if len(containing) > 0:
-            cell_val = containing.iloc[0]["lst_satellite_c"]
-            print(f"  [diagnostic] Zonal-stats value for the cell at city center: "
-                  f"{cell_val:.1f}°C  (compare to the direct pixel sample above — "
-                  f"should be within ~1-2°C of each other)\n")
-    except Exception as diag_err:
-        print(f"  [diagnostic] Cross-check skipped: {diag_err}\n")
 
-    # Compare against the synthetic estimate already shown in the app
-    validation = None
-    if features_path.exists():
-        features = pd.read_parquet(features_path)
-        merged = (
-            grid[["grid_id", "lst_satellite_c"]]
-            .merge(features[["grid_id", "lst_mean"]], on="grid_id", how="inner")
-            .dropna()
+        center_point = Point(
+            center_lon,
+            center_lat,
         )
-        if len(merged) >= 10:
-            diff = merged["lst_satellite_c"] - merged["lst_mean"]
-            rmse = float(np.sqrt((diff ** 2).mean()))
-            mae = float(diff.abs().mean())
-            corr = float(merged["lst_satellite_c"].corr(merged["lst_mean"]))
-            validation = {"rmse_c": round(rmse, 2), "mae_c": round(mae, 2), "correlation": round(corr, 3)}
-            print("\nValidation — synthetic estimate vs real satellite measurement:")
-            print(f"  RMSE        : {rmse:.2f}°C")
-            print(f"  MAE         : {mae:.2f}°C")
-            print(f"  Correlation : {corr:.3f}")
 
-    # Save per-cell real values
-    out_dir = PROCESSED_DIR / city_id
-    out_path = out_dir / "landsat_validation.geojson"
-    grid[["grid_id", "lst_satellite_c", "geometry"]].to_file(out_path, driver="GeoJSON")
+        center_point_raster = gpd.GeoSeries(
+            [center_point],
+            crs="EPSG:4326",
+        ).to_crs(raster_crs).iloc[0]
+
+        containing = grid_in_raster_crs[
+            grid_in_raster_crs.geometry.contains(
+                center_point_raster
+            )
+        ]
+
+        if len(containing) > 0:
+
+            center_grid_value = grid.loc[
+                containing.index[0],
+                "lst_satellite_c",
+            ]
+
+            print(
+                "City-centre grid-cell mean: "
+                f"{center_grid_value} C"
+            )
+
+    except Exception as exc:
+        print(f"Grid cross-check skipped: {exc}")
+
+    # Compare with synthetic feature data.
+    validation = None
+    comparison_note = (
+        "Diagnostic comparison against synthetic lst_mean; "
+        "not independent XGBoost validation."
+    )
+
+    if features_path.exists():
+
+        features = pd.read_parquet(features_path)
+
+        required = {"grid_id", "lst_mean"}
+
+        if required.issubset(features.columns):
+
+            merged = (
+                grid[["grid_id", "lst_satellite_c"]]
+                .merge(
+                    features[["grid_id", "lst_mean"]],
+                    on="grid_id",
+                    how="inner",
+                    validate="one_to_one",
+                )
+                .dropna()
+            )
+
+            merged = merged[
+                np.isfinite(merged["lst_satellite_c"])
+                & np.isfinite(merged["lst_mean"])
+            ]
+
+            if len(merged) >= 10:
+
+                diff = (
+                    merged["lst_satellite_c"]
+                    - merged["lst_mean"]
+                )
+
+                rmse = float(
+                    np.sqrt(np.mean(diff ** 2))
+                )
+
+                mae = float(
+                    np.mean(np.abs(diff))
+                )
+
+                corr = float(
+                    merged["lst_satellite_c"].corr(
+                        merged["lst_mean"]
+                    )
+                )
+
+                if not np.isfinite(corr):
+                    corr = None
+
+                validation = {
+                    "rmse_c": round(rmse, 2),
+                    "mae_c": round(mae, 2),
+                    "correlation": (
+                        round(corr, 3)
+                        if corr is not None
+                        else None
+                    ),
+                    "comparison_cells": len(merged),
+                    "comparison_type": "synthetic_vs_landsat",
+                }
+
+                print("\nSynthetic vs Landsat diagnostic:")
+
+                print(f"RMSE: {rmse:.2f} C")
+                print(f"MAE: {mae:.2f} C")
+                print(f"Correlation: {corr}")
+
+            else:
+                print(
+                    "Not enough matching valid cells "
+                    "for comparison."
+                )
+
+        else:
+            print("Required feature columns are missing.")
+
+    # Save real satellite per-cell values.
+    out_path = city_dir / "landsat_validation.geojson"
+
+    grid[
+        ["grid_id", "lst_satellite_c", "geometry"]
+    ].to_file(
+        out_path,
+        driver="GeoJSON",
+    )
 
     meta = {
         "city_id": city_id,
-        "source": "Landsat Collection 2 Level-2 Surface Temperature (USGS/NASA, via Microsoft Planetary Computer)",
+        "source": (
+            "Landsat Collection 2 Level-2 Surface Temperature "
+            "(USGS/NASA, via Microsoft Planetary Computer)"
+        ),
         "scene_id": item.id,
         "scene_datetime": item.properties["datetime"],
         "cloud_cover_pct": item.properties.get("eo:cloud_cover"),
         "platform": item.properties.get("platform"),
         "cells_covered": cells_covered,
         "total_cells": len(grid),
+        "valid_pixels": valid_count,
+        "total_pixels": int(lst_celsius.size),
         "validation": validation,
+        "validation_note": comparison_note,
         "fetched_at": datetime.utcnow().isoformat() + "Z",
     }
-    meta_path = out_dir / "landsat_validation_meta.json"
-    meta_path.write_text(json.dumps(meta, indent=2))
+
+    meta_path = city_dir / "landsat_validation_meta.json"
+
+    meta_path.write_text(
+        json.dumps(meta, indent=2),
+        encoding="utf-8",
+    )
 
     print(f"\nSaved: {out_path}")
     print(f"Saved: {meta_path}")
-    print("Done.\n")
+    print("Landsat fetch completed.\n")
+
     return meta
 
 
-def fetch_many(city_ids, cloud_cover_max: int = 30, pause_seconds: float = 1.0):
-    """
-    Run fetch_real_lst for several cities in one go, continuing past any
-    individual failures (cloud cover, no scene found, network hiccup, etc.)
-    and printing a summary table at the end.
-    """
-    import time
+def fetch_many(
+    city_ids,
+    cloud_cover_max=30,
+    pause_seconds=1.0,
+):
 
     results = []
+
     for i, city_id in enumerate(city_ids, 1):
-        print(f"\n{'=' * 60}")
+
+        print("\n" + "=" * 60)
         print(f"[{i}/{len(city_ids)}] {city_id}")
-        print('=' * 60)
+        print("=" * 60)
+
         try:
-            meta = fetch_real_lst(city_id, cloud_cover_max=cloud_cover_max)
-            results.append({"city_id": city_id, "status": "ok", "meta": meta})
-        except FetchError as e:
-            print(f"  SKIPPED: {e}")
-            results.append({"city_id": city_id, "status": "skipped", "error": str(e)})
-        except Exception as e:
-            print(f"  FAILED: {e}")
-            results.append({"city_id": city_id, "status": "failed", "error": str(e)})
+            meta = fetch_real_lst(
+                city_id,
+                cloud_cover_max=cloud_cover_max,
+            )
+
+            results.append({
+                "city_id": city_id,
+                "status": "ok",
+                "meta": meta,
+            })
+
+        except FetchError as exc:
+
+            print(f"SKIPPED: {exc}")
+
+            results.append({
+                "city_id": city_id,
+                "status": "skipped",
+                "error": str(exc),
+            })
+
+        except Exception as exc:
+
+            print(f"FAILED: {exc}")
+
+            results.append({
+                "city_id": city_id,
+                "status": "failed",
+                "error": str(exc),
+            })
 
         if i < len(city_ids):
-            time.sleep(pause_seconds)  # be polite to the free public API
+            time.sleep(pause_seconds)
 
-    print(f"\n\n{'=' * 60}")
-    print("BATCH SUMMARY")
-    print('=' * 60)
-    for r in results:
-        if r["status"] == "ok":
-            v = r["meta"].get("validation")
-            tag = f"RMSE {v['rmse_c']}°C, corr {v['correlation']}" if v else "no comparison data"
-            print(f"  OK       {r['city_id']:<16} {tag}")
+    print("\nBATCH SUMMARY")
+
+    for result in results:
+
+        if result["status"] == "ok":
+
+            validation = result["meta"].get("validation")
+
+            if validation:
+                print(
+                    f"{result['city_id']}: "
+                    f"RMSE {validation['rmse_c']} C"
+                )
+            else:
+                print(
+                    f"{result['city_id']}: "
+                    "No comparison data"
+                )
+
         else:
-            print(f"  {r['status'].upper():<9}{r['city_id']:<16} {r.get('error', '')}")
+            print(
+                f"{result['city_id']}: "
+                f"{result['status']} - "
+                f"{result['error']}"
+            )
 
-    ok_count = sum(1 for r in results if r["status"] == "ok")
-    print(f"\n{ok_count}/{len(city_ids)} cities completed successfully.")
     return results
 
 
 if __name__ == "__main__":
+
     if len(sys.argv) > 1 and sys.argv[1] == "all":
+
         fetch_many(list(CITIES.keys()))
+
     elif len(sys.argv) > 1 and "," in sys.argv[1]:
-        fetch_many([c.strip() for c in sys.argv[1].split(",")])
+
+        fetch_many([
+            city.strip()
+            for city in sys.argv[1].split(",")
+        ])
+
     else:
-        target_city = sys.argv[1] if len(sys.argv) > 1 else "new_delhi"
+
+        target_city = (
+            sys.argv[1]
+            if len(sys.argv) > 1
+            else "new_delhi"
+        )
+
         try:
             fetch_real_lst(target_city)
-        except FetchError as e:
-            print(f"\nFailed: {e}")
+
+        except FetchError as exc:
+            print(f"\nFailed: {exc}")
             sys.exit(1)

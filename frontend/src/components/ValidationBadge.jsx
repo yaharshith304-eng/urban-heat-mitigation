@@ -1,3 +1,4 @@
+
 import { useState } from 'react';
 import { Satellite, ChevronDown, ChevronUp } from 'lucide-react';
 import './ValidationBadge.css';
@@ -7,25 +8,49 @@ export default function ValidationBadge({ validation }) {
 
   if (!validation || !validation.available) return null;
 
-  const { validation: stats, scene_datetime, cloud_cover_pct, platform, cells_covered, total_cells } = validation;
-  const coveragePct = total_cells ? Math.round((cells_covered / total_cells) * 100) : null;
-  const sceneDate = scene_datetime ? new Date(scene_datetime).toLocaleDateString('en-IN', {
-    year: 'numeric', month: 'short', day: 'numeric',
-  }) : null;
+  const {
+    validation: stats,
+    scene_datetime,
+    cloud_cover_pct,
+    platform,
+    cells_covered,
+    total_cells,
+    validation_note,
+  } = validation;
 
-  // Be honest about how well the synthetic estimate actually matched —
-  // a correlation this low means the spatial pattern genuinely differs,
-  // which is a real finding, not something to badge as "verified."
-  const corr = stats?.correlation;
-  const isGoodMatch = corr !== undefined && corr !== null && corr >= 0.4;
-  const label = isGoodMatch ? 'Verified against real Landsat data' : 'Compared against real Landsat data';
+  const coveragePct =
+    total_cells > 0
+      ? ((cells_covered / total_cells) * 100).toFixed(1)
+      : null;
+
+  const sceneDate = scene_datetime
+    ? new Date(scene_datetime).toLocaleDateString('en-IN', {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      })
+    : 'Not available';
+
+  const hasStats = stats && (
+    stats.rmse_c != null ||
+    stats.mae_c != null ||
+    stats.correlation != null
+  );
 
   return (
-    <div className={`validation-badge${expanded ? ' expanded' : ''}${isGoodMatch ? '' : ' weak-match'}`}>
-      <button className="validation-badge-trigger" onClick={() => setExpanded((e) => !e)}>
+    <div className={`validation-badge${expanded ? ' expanded' : ''} weak-match`}>
+      <button
+        className="validation-badge-trigger"
+        onClick={() => setExpanded((e) => !e)}
+        aria-expanded={expanded}
+      >
         <Satellite size={13} />
-        <span>{label}</span>
-        {stats && <span className="validation-rmse">±{stats.rmse_c}°C</span>}
+        <span>Landsat diagnostic comparison</span>
+        {stats?.rmse_c != null && (
+          <span className="validation-rmse">
+            RMSE: {stats.rmse_c}°C
+          </span>
+        )}
         {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
       </button>
 
@@ -33,38 +58,79 @@ export default function ValidationBadge({ validation }) {
         <div className="validation-detail">
           <div className="validation-row">
             <span>Satellite</span>
-            <strong>{platform === 'landsat-9' ? 'Landsat 9' : platform === 'landsat-8' ? 'Landsat 8' : platform}</strong>
+            <strong>
+              {platform === 'landsat-9'
+                ? 'Landsat 9'
+                : platform === 'landsat-8'
+                  ? 'Landsat 8'
+                  : platform || 'Not available'}
+            </strong>
           </div>
+
           <div className="validation-row">
             <span>Scene date</span>
             <strong>{sceneDate}</strong>
           </div>
+
           <div className="validation-row">
             <span>Cloud cover</span>
-            <strong>{cloud_cover_pct}%</strong>
+            <strong>
+              {cloud_cover_pct != null
+                ? `${cloud_cover_pct}%`
+                : 'Not available'}
+            </strong>
           </div>
+
           <div className="validation-row">
             <span>Grid coverage</span>
-            <strong>{coveragePct}% of cells</strong>
+            <strong>
+              {coveragePct != null
+                ? `${coveragePct}% (${cells_covered}/${total_cells})`
+                : 'Not available'}
+            </strong>
           </div>
-          {stats && (
+
+          {hasStats && (
             <>
               <div className="validation-divider" />
-              <div className="validation-row">
-                <span>Mean error (RMSE)</span>
-                <strong>{stats.rmse_c}°C</strong>
-              </div>
-              <div className="validation-row">
-                <span>Correlation</span>
-                <strong>{stats.correlation}</strong>
-              </div>
+
+              {stats.rmse_c != null && (
+                <div className="validation-row">
+                  <span>RMSE</span>
+                  <strong>{stats.rmse_c}°C</strong>
+                </div>
+              )}
+
+              {stats.mae_c != null && (
+                <div className="validation-row">
+                  <span>MAE</span>
+                  <strong>{stats.mae_c}°C</strong>
+                </div>
+              )}
+
+              {stats.correlation != null && (
+                <div className="validation-row">
+                  <span>Spatial correlation</span>
+                  <strong>{stats.correlation}</strong>
+                </div>
+              )}
             </>
           )}
+
           <p className="validation-note">
-            {isGoodMatch
-              ? "This city's synthetic temperature estimate was checked cell-by-cell against a real Landsat thermal measurement — the numbers above show how close they came."
-              : "This city's synthetic spatial pattern was checked against a real Landsat thermal measurement from a single overpass. The absolute temperature range was in the right ballpark, but the within-city pattern didn't closely track this particular scene — shown here transparently rather than rounded up to a false \"verified.\""}
+            Diagnostic comparison of the synthetic land-surface
+            temperature estimates with Landsat observations from
+            a single satellite scene. This is not independent
+            validation of the trained XGBoost model. Results show
+            differences between the two datasets and should not
+            be interpreted as proof of real-world prediction accuracy.
           </p>
+
+          {validation_note && (
+            <p className="validation-note">
+              {validation_note}
+            </p>
+          )}
         </div>
       )}
     </div>
